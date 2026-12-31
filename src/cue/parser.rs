@@ -255,12 +255,10 @@ pub fn parse_cue(input: &str) -> Result<Cue, CueError> {
                     cue.meta.rem.push((key, value));
                 }
             }
-            "CDTEXTFILE" => {
-                if tokens.len() >= 2 {
-                    cue.meta
-                        .rem
-                        .push(("CDTEXTFILE".to_string(), tokens[1..].join(" ")));
-                }
+            "CDTEXTFILE" if tokens.len() >= 2 => {
+                cue.meta
+                    .rem
+                    .push(("CDTEXTFILE".to_string(), tokens[1..].join(" ")));
             }
             _ => {
                 // Ignore unrecognized commands for tolerance.
