@@ -100,6 +100,17 @@ pub fn extract_audio_file_to_wav(
         }
     }
 
+    // Only the final partial CDDA sector may need silence. A larger
+    // shortfall means the input changed or decoding stopped unexpectedly.
+    if current_frame < end_sample {
+        let missing = end_sample - current_frame;
+        if missing >= CDDA_SAMPLES_PER_FRAME {
+            return Err(ExtractError::InvalidRange(
+                track.source_path.display().to_string(),
+            ));
+        }
+        writer.write_all(&[0; 2352][..missing as usize * 4])?;
+    }
     Ok(())
 }
 
@@ -171,14 +182,7 @@ fn decode_and_count_frames(path: &Path, decoder: &mut AudioDecoder) -> Result<u6
         total_sample_frames += decoded.frames() as u64;
     }
 
-    if total_sample_frames % CDDA_SAMPLES_PER_FRAME != 0 {
-        return Err(ExtractError::InvalidAudioFormat(
-            path.display().to_string(),
-            "audio length is not aligned to CDDA frames".to_string(),
-        ));
-    }
-
-    Ok(total_sample_frames / CDDA_SAMPLES_PER_FRAME)
+    Ok(total_sample_frames.div_ceil(CDDA_SAMPLES_PER_FRAME))
 }
 
 fn validate_audio_spec(decoded: &AudioBufferRef<'_>, path: &Path) -> Result<usize, ExtractError> {

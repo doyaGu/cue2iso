@@ -193,3 +193,31 @@ fn mixed_sector_sizes_respect_index00_and_track_selection() {
     assert_eq!(fs::read(base.join("track01_mode1_2048.iso")).unwrap(), data);
     assert_eq!(wav_data(&base.join("track02_audio.wav")), audio);
 }
+
+#[cfg(feature = "audio-decode")]
+#[test]
+fn partial_final_pcm_sector_is_padded_only_at_the_end() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let samples = [0x12, 0x34, 0x56, 0x78].repeat(589);
+    let size = samples.len() as u32;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + size).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend([1, 0, 2, 0]);
+    wav.extend(44100u32.to_le_bytes());
+    wav.extend(176400u32.to_le_bytes());
+    wav.extend([4, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(size.to_le_bytes());
+    wav.extend(&samples);
+    fs::write(base.join("source.wav"), wav).unwrap();
+    let cue = "FILE source.wav WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n\
+               TRACK 02 AUDIO\nPREGAP 00:00:01\nINDEX 01 00:00:01";
+    convert(base, cue, &["--pregap", "include"]);
+    assert_eq!(wav_data(&base.join("track01_audio.wav")), samples[..2352]);
+    let mut expected = vec![0; 4704];
+    expected[2352..2356].copy_from_slice(&samples[2352..]);
+    assert_eq!(wav_data(&base.join("track02_audio.wav")), expected);
+}
