@@ -27,8 +27,6 @@ jobs:
             target: aarch64-pc-windows-msvc
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-15
-            target: aarch64-apple-darwin
     env:
       TARGET: ${{ matrix.target }}
     steps:
@@ -68,6 +66,22 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+      # The regular CI workflow runs the test suite on Apple silicon.
+      # Build both macOS archives with one SDK and the same locked sources.
+      - name: Cross-compile and verify the Apple silicon archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          arm=aarch64-apple-darwin
+          rustup target add --toolchain stable "$arm"
+          cargo +stable build --locked --release --features audio-decode --bin cue2iso --target "$arm"
+          binary="target/$arm/release/cue2iso"
+          lipo "$binary" -verify_arch arm64
+          package="${PACKAGE%-$TARGET}-$arm"
+          mkdir "$package"
+          cp "$binary" README.md LICENSE "$package/"
+          tar -czf "$package.tar.gz" "$package"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.target }}
