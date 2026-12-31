@@ -24,21 +24,12 @@ pub fn audio_total_frames(path: &Path, _file_type: &FileType) -> Result<u64, Ext
     Ok(total_frames)
 }
 
-pub fn extract_audio_file_to_wav(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
-    let sector_size = 2352u64;
-    let (start, end, _total_frames) = super::compute_frame_range(track, sector_size)?;
-    let start_sample = start * CDDA_SAMPLES_PER_FRAME;
-    let end_sample = end * CDDA_SAMPLES_PER_FRAME;
-    let data_len = (end_sample - start_sample) * 4;
-
-    if data_len > u32::MAX as u64 {
-        return Err(ExtractError::OutputTooLarge(out_path.display().to_string()));
-    }
-
-    let output = File::create(out_path)?;
-    let mut writer = std::io::BufWriter::new(output);
-    super::write_wav_header(&mut writer, data_len as u32)?;
-
+pub fn extract_audio_file_to_wav(
+    track: &PlanItem,
+    writer: &mut impl Write,
+) -> Result<(), ExtractError> {
+    let start_sample = track.start_frame * CDDA_SAMPLES_PER_FRAME;
+    let end_sample = track.end_frame * CDDA_SAMPLES_PER_FRAME;
     let mut decoder = open_audio(&track.source_path)?;
     let mut current_frame = 0u64;
 
@@ -109,7 +100,6 @@ pub fn extract_audio_file_to_wav(track: &PlanItem, out_path: &Path) -> Result<()
         }
     }
 
-    writer.flush()?;
     Ok(())
 }
 
@@ -177,13 +167,8 @@ fn decode_and_count_frames(path: &Path, decoder: &mut AudioDecoder) -> Result<u6
             Err(err) => return Err(map_audio_error(path, err)),
         };
 
-        let channels = validate_audio_spec(&decoded, path)?;
-        let mut sample_buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
-        sample_buf.copy_interleaved_ref(decoded);
-
-        let samples = sample_buf.samples();
-        let frames_in_buf = samples.len() / channels;
-        total_sample_frames = total_sample_frames.saturating_add(frames_in_buf as u64);
+        validate_audio_spec(&decoded, path)?;
+        total_sample_frames += decoded.frames() as u64;
     }
 
     if total_sample_frames % CDDA_SAMPLES_PER_FRAME != 0 {

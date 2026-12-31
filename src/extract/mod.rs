@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::layout::LayoutTrack;
@@ -77,7 +77,6 @@ pub enum ExtractError {
     OutputExists(String),
     #[error("Output would overwrite a source file: {0}")]
     SourceCollision(String),
-
     #[error("Invalid track range for {0}")]
     InvalidRange(String),
     #[error("Unsupported output size: {0}")]
@@ -92,96 +91,28 @@ pub enum ExtractError {
     Io(#[from] std::io::Error),
 }
 
-// ---------------------------------------------------------------------------
-// TrackSource – unifies LayoutTrack / PlanItem for shared frame logic
-// ---------------------------------------------------------------------------
-
-/// Common interface over track-source structs, eliminating duplication
-/// in frame-range and total-frame calculations.
-pub(crate) trait TrackSource {
-    fn track_number(&self) -> u8;
-    fn mode(&self) -> TrackMode;
-    fn file_type(&self) -> &FileType;
-    fn source_path(&self) -> &Path;
-    fn start_frame(&self) -> u64;
-    /// Known end frame, or `None` to infer from file size.
-    fn end_frame_hint(&self) -> Option<u64>;
-}
-
-impl TrackSource for LayoutTrack {
-    fn track_number(&self) -> u8 {
-        self.track_number
-    }
-    fn mode(&self) -> TrackMode {
-        self.mode
-    }
-    fn file_type(&self) -> &FileType {
-        &self.file_type
-    }
-    fn source_path(&self) -> &Path {
-        &self.source_path
-    }
-    fn start_frame(&self) -> u64 {
-        self.start_frame
-    }
-    fn end_frame_hint(&self) -> Option<u64> {
-        self.end_frame
-    }
-}
-
-impl TrackSource for PlanItem {
-    fn track_number(&self) -> u8 {
-        self.track_number
-    }
-    fn mode(&self) -> TrackMode {
-        self.mode
-    }
-    fn file_type(&self) -> &FileType {
-        &self.file_type
-    }
-    fn source_path(&self) -> &Path {
-        &self.source_path
-    }
-    fn start_frame(&self) -> u64 {
-        self.start_frame
-    }
-    fn end_frame_hint(&self) -> Option<u64> {
-        Some(self.end_frame)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Unified frame helpers (replaces 4 near-duplicate functions)
-// ---------------------------------------------------------------------------
-
-fn resolve_total_frames(track: &impl TrackSource, sector_size: u64) -> Result<u64, ExtractError> {
-    if track.mode().is_audio() && track.file_type().is_audio() {
-        return audio_total_frames(track.source_path(), track.file_type());
-    }
-    if !track.file_type().is_binary() {
+fn resolve_end_frame(track: &LayoutTrack) -> Result<u64, ExtractError> {
+    let invalid = || ExtractError::InvalidRange(track.source_path.display().to_string());
+    let limit = if track.mode.is_audio() && track.file_type.is_audio() {
+        audio_total_frames(&track.source_path, &track.file_type)?
+    } else if track.file_type.is_binary() {
+        let size = track.mode.sector_size();
+        let bytes = open_source(&track.source_path)?.get_ref().metadata()?.len();
+        if bytes % size != 0 {
+            return Err(invalid());
+        }
+        bytes / size
+    } else {
         return Err(ExtractError::UnsupportedSourceType {
-            track: track.track_number(),
-            file_type: track.file_type().clone(),
+            track: track.track_number,
+            file_type: track.file_type.clone(),
         });
+    };
+    let end = track.end_frame.unwrap_or(limit);
+    if end <= track.start_frame || end > limit {
+        return Err(invalid());
     }
-    total_frames(track.source_path(), sector_size)
-}
-
-fn compute_frame_range(
-    track: &impl TrackSource,
-    sector_size: u64,
-) -> Result<(u64, u64, u64), ExtractError> {
-    let total = resolve_total_frames(track, sector_size)?;
-    let start = track.start_frame();
-    let end = track.end_frame_hint().unwrap_or(total);
-
-    if start >= end || end > total {
-        return Err(ExtractError::InvalidRange(
-            track.source_path().display().to_string(),
-        ));
-    }
-
-    Ok((start, end, total))
+    Ok(end)
 }
 
 // ---------------------------------------------------------------------------
@@ -197,14 +128,10 @@ pub fn plan_outputs(
     let mut plan = Vec::with_capacity(layout.len());
 
     for track in layout {
-        let (start, end, _) = compute_frame_range(track, track.mode.sector_size())?;
-        let frame_count = end - start;
-        let output_kind = determine_output_kind(
-            track,
-            frame_count,
-            mode2_sample,
-            mode2_detect_during_extract,
-        )?;
+        let end = resolve_end_frame(track)?;
+        let frames = end - track.start_frame;
+        let output_kind =
+            determine_output_kind(track, frames, mode2_sample, mode2_detect_during_extract)?;
         let extension = output_kind.extension();
         let file_name = format!(
             "track{:02}_{}.{}",
@@ -217,9 +144,9 @@ pub fn plan_outputs(
             mode: track.mode,
             file_type: track.file_type.clone(),
             source_path: track.source_path.clone(),
-            start_frame: start,
+            start_frame: track.start_frame,
             end_frame: end,
-            frame_count,
+            frame_count: frames,
             output_kind,
             output_path,
         });
@@ -275,51 +202,62 @@ pub fn extract_all_with_sources(
         }
     }
 
-    let mut outputs = Vec::new();
+    plan.iter()
+        .map(|item| extract_one(item, overwrite))
+        .collect()
+}
 
-    for item in plan {
-        if let Some(parent) = item.output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let output_item = match item.output_kind {
-            OutputKind::Wav => {
-                extract_audio_2352_to_wav(item, &item.output_path)?;
-                OutputItem {
-                    track_number: item.track_number,
-                    kind: OutputKind::Wav,
-                    path: item.output_path.clone(),
-                }
-            }
+fn extract_one(item: &PlanItem, overwrite: bool) -> Result<OutputItem, ExtractError> {
+    let dir = item.output_path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let (kind, file) = if item.output_kind == OutputKind::AutoMode2 {
+        extract_mode2_auto_single_pass(item, dir)?
+    } else {
+        let mut file = NamedTempFile::new_in(dir)?;
+        let mut writer = BufWriter::new(file.as_file_mut());
+        match item.output_kind {
+            OutputKind::Wav => extract_audio_2352_to_wav(item, &mut writer)?,
             OutputKind::Iso => {
-                match item.mode {
-                    TrackMode::Mode1_2048 => extract_mode1_2048(item, &item.output_path)?,
-                    TrackMode::Mode1_2352 => extract_mode1_2352_to_iso(item, &item.output_path)?,
-                    TrackMode::Mode2_2352 => extract_mode2_form1_to_iso(item, &item.output_path)?,
-                    TrackMode::Mode2_2336 => extract_raw_bin(item, &item.output_path)?,
-                    TrackMode::Audio => extract_audio_2352_to_wav(item, &item.output_path)?,
-                }
-                OutputItem {
-                    track_number: item.track_number,
-                    kind: OutputKind::Iso,
-                    path: item.output_path.clone(),
-                }
+                let offset = match item.mode {
+                    TrackMode::Mode1_2048 => 0,
+                    TrackMode::Mode1_2352 => 16,
+                    TrackMode::Mode2_2352 => 24,
+                    _ => {
+                        return Err(ExtractError::InvalidRange(
+                            item.source_path.display().to_string(),
+                        ))
+                    }
+                };
+                extract_fixed_sector(item, &mut writer, offset, 2048)?;
             }
             OutputKind::Bin => {
-                extract_raw_bin(item, &item.output_path)?;
-                OutputItem {
-                    track_number: item.track_number,
-                    kind: OutputKind::Bin,
-                    path: item.output_path.clone(),
-                }
+                extract_fixed_sector(item, &mut writer, 0, item.mode.sector_size() as usize)?
             }
-            OutputKind::AutoMode2 => extract_mode2_auto_single_pass(item, overwrite)?,
-        };
+            OutputKind::AutoMode2 => unreachable!(),
+        }
+        writer.flush()?;
+        drop(writer);
+        (item.output_kind, file)
+    };
 
-        outputs.push(output_item);
+    // Publish only the selected, fully written file. A failed conversion
+    // leaves existing outputs and the unused Mode 2 extension alone.
+    let path = if item.output_kind == OutputKind::AutoMode2 {
+        item.output_path.with_extension(kind.extension())
+    } else {
+        item.output_path.clone()
+    };
+    if overwrite {
+        file.persist(&path)
+    } else {
+        file.persist_noclobber(&path)
     }
-
-    Ok(outputs)
+    .map_err(|error| ExtractError::Io(error.error))?;
+    Ok(OutputItem {
+        track_number: item.track_number,
+        kind,
+        path,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -340,14 +278,16 @@ fn determine_output_kind(
         TrackMode::Mode2_2352 => {
             let count = mode2_sample.unwrap_or(frames).clamp(1, frames);
             let mut input = open_source(&track.source_path)?;
-            input.seek(SeekFrom::Start(track.start_frame * MODE2_SECTOR_SIZE))?;
+            input.seek(SeekFrom::Start(
+                track.start_frame * track.mode.sector_size(),
+            ))?;
             let mut buffer = [0u8; MODE2_SECTOR_SIZE as usize];
             for i in 0..count {
                 if count < frames && i > 0 {
                     // Multiply before division to include the final sector.
                     let offset = (i as u128 * (frames - 1) as u128 / (count - 1) as u128) as u64;
                     input.seek(SeekFrom::Start(
-                        track.start_frame * MODE2_SECTOR_SIZE + offset * MODE2_SECTOR_SIZE,
+                        track.start_frame * track.mode.sector_size() + offset * MODE2_SECTOR_SIZE,
                     ))?;
                 }
                 input.read_exact(&mut buffer)?;
@@ -379,152 +319,72 @@ fn is_mode2_form1_sector(buffer: &[u8]) -> bool {
     (buffer[18] & MODE2_FORM2_FLAG) == 0
 }
 
-fn extract_mode1_2048(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
-    extract_fixed_sector(track, out_path, 2048, 0, 2048)
-}
-
-fn extract_mode1_2352_to_iso(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
-    extract_fixed_sector(track, out_path, 2352, 16, 2048)
-}
-
-fn extract_mode2_form1_to_iso(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
-    extract_fixed_sector(track, out_path, 2352, 24, 2048)
-}
-
-fn extract_audio_2352_to_wav(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
+fn extract_audio_2352_to_wav(
+    track: &PlanItem,
+    writer: &mut impl Write,
+) -> Result<(), ExtractError> {
+    let data_len = track
+        .frame_count
+        .checked_mul(2352)
+        .filter(|&len| len <= u64::from(u32::MAX - 36))
+        .ok_or_else(|| ExtractError::OutputTooLarge(track.output_path.display().to_string()))?;
+    write_wav_header(&mut *writer, data_len as u32)?;
     if track.file_type.is_audio() {
-        return extract_audio_file_to_wav(track, out_path);
+        return extract_audio_file_to_wav(track, writer);
     }
-
-    let sector_size = 2352u64;
-    let (start, end, _total) = compute_frame_range(track, sector_size)?;
-    let frames = end - start;
-    let data_len = frames * sector_size;
-
-    if data_len > u32::MAX as u64 {
-        return Err(ExtractError::OutputTooLarge(out_path.display().to_string()));
-    }
-
-    let mut input = open_source(&track.source_path)?;
-    input.seek(SeekFrom::Start(start * sector_size))?;
-
-    let output = File::create(out_path)?;
-    let mut writer = BufWriter::new(output);
-    write_wav_header(&mut writer, data_len as u32)?;
-
-    let mut buffer = vec![0u8; sector_size as usize];
-    for _ in 0..frames {
-        input.read_exact(&mut buffer)?;
-        if track.file_type == FileType::Motorola {
-            swap_endianness_16(&mut buffer);
-        }
-        writer.write_all(&buffer)?;
-    }
-    writer.flush()?;
-
-    Ok(())
-}
-
-fn extract_raw_bin(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
-    let sector_size = track.mode.sector_size() as usize;
-    extract_fixed_sector(track, out_path, sector_size, 0, sector_size)
+    extract_fixed_sector(track, writer, 0, 2352)
 }
 
 fn extract_fixed_sector(
     track: &PlanItem,
-    out_path: &Path,
-    sector_size: usize,
+    writer: &mut impl Write,
     data_offset: usize,
     data_len: usize,
 ) -> Result<(), ExtractError> {
-    let sector_size_u64 = sector_size as u64;
-    let (start, end, _total) = compute_frame_range(track, sector_size_u64)?;
-    let frames = end - start;
-
     let mut input = open_source(&track.source_path)?;
-    input.seek(SeekFrom::Start(start * sector_size_u64))?;
-
-    let output = File::create(out_path)?;
-    let mut writer = BufWriter::new(output);
-
-    let mut buffer = vec![0u8; sector_size];
-    for _ in 0..frames {
+    input.seek(SeekFrom::Start(
+        track.start_frame * track.mode.sector_size(),
+    ))?;
+    let mut buffer = vec![0u8; track.mode.sector_size() as usize];
+    for _ in track.start_frame..track.end_frame {
         input.read_exact(&mut buffer)?;
+        if track.mode.is_audio() && track.file_type == FileType::Motorola {
+            swap_endianness_16(&mut buffer);
+        }
         writer.write_all(&buffer[data_offset..data_offset + data_len])?;
     }
-    writer.flush()?;
-
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Mode2 auto (single-pass detect + extract)
-// ---------------------------------------------------------------------------
-
-fn auto_output_paths(item: &PlanItem) -> Result<(PathBuf, PathBuf), ExtractError> {
-    let out_dir = item
-        .output_path
-        .parent()
-        .ok_or_else(|| ExtractError::InvalidRange(item.output_path.display().to_string()))?;
-    let iso_name = format!("track{:02}_{}.iso", item.track_number, item.mode);
-    let bin_name = format!("track{:02}_{}.bin", item.track_number, item.mode);
-    Ok((out_dir.join(iso_name), out_dir.join(bin_name)))
 }
 
 fn extract_mode2_auto_single_pass(
     item: &PlanItem,
-    overwrite: bool,
-) -> Result<OutputItem, ExtractError> {
-    let (start, end, _total) = compute_frame_range(item, MODE2_SECTOR_SIZE)?;
-    let frames = end - start;
-
-    let (iso_path, bin_path) = auto_output_paths(item)?;
-    let iso_tmp = iso_path.with_extension("iso.tmp");
-    let bin_tmp = bin_path.with_extension("bin.tmp");
-
-    if overwrite {
-        let _ = fs::remove_file(&iso_path);
-        let _ = fs::remove_file(&bin_path);
-    }
-
+    dir: &Path,
+) -> Result<(OutputKind, NamedTempFile), ExtractError> {
     let mut input = open_source(&item.source_path)?;
-    input.seek(SeekFrom::Start(start * MODE2_SECTOR_SIZE))?;
+    input.seek(SeekFrom::Start(item.start_frame * MODE2_SECTOR_SIZE))?;
+    let mut iso_file = NamedTempFile::new_in(dir)?;
+    let mut bin_file = NamedTempFile::new_in(dir)?;
+    let mut iso = BufWriter::new(iso_file.as_file_mut());
+    let mut bin = BufWriter::new(bin_file.as_file_mut());
 
-    let mut iso_writer = BufWriter::new(File::create(&iso_tmp)?);
-    let mut bin_writer = BufWriter::new(File::create(&bin_tmp)?);
-
-    let mut buffer = vec![0u8; MODE2_SECTOR_SIZE as usize];
+    let mut buffer = [0u8; MODE2_SECTOR_SIZE as usize];
     let mut all_form1 = true;
-    for _ in 0..frames {
+    for _ in item.start_frame..item.end_frame {
         input.read_exact(&mut buffer)?;
-        if all_form1 && !is_mode2_form1_sector(&buffer) {
-            all_form1 = false;
-        }
-        bin_writer.write_all(&buffer)?;
+        bin.write_all(&buffer)?;
+        all_form1 = all_form1 && is_mode2_form1_sector(&buffer);
         if all_form1 {
-            iso_writer.write_all(&buffer[24..24 + 2048])?;
+            iso.write_all(&buffer[24..24 + 2048])?;
         }
     }
-
-    iso_writer.flush()?;
-    bin_writer.flush()?;
-
     if all_form1 {
-        let _ = fs::remove_file(&bin_tmp);
-        fs::rename(&iso_tmp, &iso_path)?;
-        Ok(OutputItem {
-            track_number: item.track_number,
-            kind: OutputKind::Iso,
-            path: iso_path,
-        })
+        iso.flush()?;
+        drop(iso);
+        Ok((OutputKind::Iso, iso_file))
     } else {
-        let _ = fs::remove_file(&iso_tmp);
-        fs::rename(&bin_tmp, &bin_path)?;
-        Ok(OutputItem {
-            track_number: item.track_number,
-            kind: OutputKind::Bin,
-            path: bin_path,
-        })
+        bin.flush()?;
+        drop(bin);
+        Ok((OutputKind::Bin, bin_file))
     }
 }
 
@@ -547,21 +407,6 @@ fn swap_endianness_16(buffer: &mut [u8]) {
     for chunk in buffer.chunks_exact_mut(2) {
         chunk.swap(0, 1);
     }
-}
-
-fn total_frames(path: &Path, sector_size: u64) -> Result<u64, ExtractError> {
-    let metadata = fs::metadata(path).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            ExtractError::MissingSource(path.display().to_string())
-        } else {
-            ExtractError::Io(err)
-        }
-    })?;
-    let len = metadata.len();
-    if len % sector_size != 0 {
-        return Err(ExtractError::InvalidRange(path.display().to_string()));
-    }
-    Ok(len / sector_size)
 }
 
 fn open_source(path: &Path) -> Result<BufReader<File>, ExtractError> {
@@ -613,7 +458,10 @@ fn audio_total_frames(path: &Path, _file_type: &FileType) -> Result<u64, Extract
 }
 
 #[cfg(not(feature = "audio-decode"))]
-fn extract_audio_file_to_wav(track: &PlanItem, _out_path: &Path) -> Result<(), ExtractError> {
+fn extract_audio_file_to_wav(
+    track: &PlanItem,
+    _writer: &mut impl Write,
+) -> Result<(), ExtractError> {
     Err(ExtractError::AudioDecodeUnavailable(
         track.source_path.display().to_string(),
     ))
@@ -638,6 +486,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_extraction_preserves_previous_output_and_cleans_up() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("disc.bin");
+        write_sectors(&source, 2352, 2, 0x10);
+        let track = LayoutTrack {
+            track_number: 1,
+            mode: TrackMode::Mode2_2352,
+            file_type: FileType::Binary,
+            source_path: source.clone(),
+            start_frame: 0,
+            end_frame: None,
+        };
+        let plan = plan_outputs(&[track], dir.path(), None, true).unwrap();
+        let output = plan[0].output_path.with_extension("bin");
+        fs::write(&output, b"previous output").unwrap();
+        // The second sector disappears between planning and extraction.
+        write_sectors(&source, 2352, 1, 0x10);
+        assert!(extract_all(&plan, true).is_err());
+        assert_eq!(fs::read(output).unwrap(), b"previous output");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn extract_mode1_2352_iso() {
         let dir = tempdir().expect("tempdir");
         let bin_path = dir.path().join("disc.bin");
@@ -655,7 +526,7 @@ mod tests {
             output_path: dir.path().join("out.iso"),
         };
 
-        extract_mode1_2352_to_iso(&track, &track.output_path).expect("extract");
+        extract_all(std::slice::from_ref(&track), false).expect("extract");
 
         let out = fs::read(&track.output_path).expect("read output");
         assert_eq!(out.len(), 4096);
@@ -679,7 +550,7 @@ mod tests {
             output_path: dir.path().join("out.wav"),
         };
 
-        extract_audio_2352_to_wav(&track, &track.output_path).expect("extract");
+        extract_all(std::slice::from_ref(&track), false).expect("extract");
 
         let out = fs::read(&track.output_path).expect("read output");
         assert_eq!(&out[0..4], b"RIFF");
@@ -713,7 +584,7 @@ mod tests {
             output_path: dir.path().join("out.wav"),
         };
 
-        extract_audio_2352_to_wav(&track, &track.output_path).expect("extract");
+        extract_all(std::slice::from_ref(&track), false).expect("extract");
 
         let out = fs::read(&track.output_path).expect("read output");
         assert_eq!(&out[44..48], &[0x01, 0x00, 0x03, 0x02]);

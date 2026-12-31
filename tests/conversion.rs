@@ -117,3 +117,24 @@ fn form2_between_samples_keeps_the_entire_raw_track() {
     assert!(!dir.path().join(ISO).exists());
     assert_eq!(fs::read(dir.path().join(BIN)).unwrap(), raw);
 }
+
+#[test]
+fn mode2_temp_and_unselected_files_are_preserved() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    for name in [ISO, BIN] {
+        fs::write(base.join(format!("{name}.tmp")), b"keep").unwrap();
+    }
+    fs::write(base.join("disc.bin"), sector(false)).unwrap();
+    convert(base, MODE2, &["--mode2-detect-extract"]);
+    assert_eq!(fs::read(base.join(ISO)).unwrap(), [0x53; 2048]);
+    assert!(!base.join(BIN).exists());
+    fs::write(base.join("disc.bin"), sector(true)).unwrap();
+    convert(base, MODE2, &["--mode2-detect-extract", "--overwrite"]);
+    assert_eq!(fs::read(base.join(ISO)).unwrap(), [0x53; 2048]);
+    assert_eq!(fs::read(base.join(BIN)).unwrap(), sector(true));
+    for name in [ISO, BIN] {
+        assert_eq!(fs::read(base.join(format!("{name}.tmp"))).unwrap(), b"keep");
+    }
+    assert_eq!(fs::read_dir(base).unwrap().count(), 6);
+}
