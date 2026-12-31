@@ -3,6 +3,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::tempdir;
 
+const MODE2: &str = "FILE disc.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00";
+const ISO: &str = "track01_mode2_2352.iso";
+const BIN: &str = "track01_mode2_2352.bin";
+
 fn run(dir: &Path, cue: &str, args: &[&str]) -> Output {
     fs::write(dir.join("disc.cue"), cue).unwrap();
     Command::new(env!("CARGO_BIN_EXE_cue2iso"))
@@ -30,6 +34,57 @@ fn wav_data(path: &Path) -> Vec<u8> {
     assert_eq!(length(4), bytes.len() - 8);
     assert_eq!(length(40), bytes.len() - 44);
     bytes[44..].to_vec()
+}
+
+fn sector(form2: bool) -> Vec<u8> {
+    let mut bytes = vec![0; 2352];
+    bytes[1..11].fill(0xff);
+    bytes[15] = 2;
+    bytes[18] = if form2 { 0x28 } else { 8 };
+    bytes[22] = bytes[18];
+    bytes[24..].fill(0x53);
+    bytes
+}
+
+#[test]
+fn overwrite_never_truncates_a_source() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("track01_mode1_2048.iso");
+    fs::write(&input, [7; 2048]).unwrap();
+    let cue = "FILE track01_mode1_2048.iso BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00";
+    let output = run(dir.path(), cue, &["--overwrite"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source file"));
+    assert_eq!(fs::read(input).unwrap(), [7; 2048]);
+}
+
+#[test]
+fn single_pass_checks_both_destinations_before_overwrite() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let input = base.join(BIN);
+    fs::write(&input, sector(false)).unwrap();
+    let cue = MODE2.replace("disc.bin", BIN);
+    let output = run(base, &cue, &["--overwrite", "--mode2-detect-extract"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(input).unwrap(), sector(false));
+    assert!(!base.join(ISO).exists());
+}
+
+#[test]
+fn protects_unselected_sources_and_checks_all_outputs_first() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    fs::write(base.join("disc.bin"), [9; 4096]).unwrap();
+    let other = base.join("track02_mode1_2048.iso");
+    fs::write(&other, [7; 2048]).unwrap();
+    let cue = "FILE disc.bin BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n\
+               TRACK 02 MODE1/2048\nINDEX 01 00:00:01\n\
+               FILE track02_mode1_2048.iso BINARY\nTRACK 03 MODE1/2048\nINDEX 01 00:00:00";
+    let output = run(base, cue, &["--overwrite", "--tracks", "1-2"]);
+    assert!(!output.status.success());
+    assert!(!base.join("track01_mode1_2048.iso").exists());
+    assert_eq!(fs::read(other).unwrap(), [7; 2048]);
 }
 
 #[test]

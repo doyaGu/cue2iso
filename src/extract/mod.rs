@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -74,6 +75,9 @@ pub enum ExtractError {
     MissingSource(String),
     #[error("Output file already exists: {0}")]
     OutputExists(String),
+    #[error("Output would overwrite a source file: {0}")]
+    SourceCollision(String),
+
     #[error("Invalid track range for {0}")]
     InvalidRange(String),
     #[error("Unsupported output size: {0}")]
@@ -226,11 +230,51 @@ pub fn plan_outputs(
 // ---------------------------------------------------------------------------
 
 pub fn extract_all(plan: &[PlanItem], overwrite: bool) -> Result<Vec<OutputItem>, ExtractError> {
+    extract_all_with_sources(plan, overwrite, &[])
+}
+
+/// Additional sources include the CUE itself and tracks omitted by --tracks.
+pub fn extract_all_with_sources(
+    plan: &[PlanItem],
+    overwrite: bool,
+    additional_sources: &[PathBuf],
+) -> Result<Vec<OutputItem>, ExtractError> {
+    // Check the whole plan before publishing even the first track.
+    let sources: HashSet<&Path> = plan
+        .iter()
+        .map(|item| item.source_path.as_path())
+        .chain(additional_sources.iter().map(PathBuf::as_path))
+        .collect();
+    let mut destinations = HashSet::new();
+    for item in plan {
+        let paths = if item.output_kind == OutputKind::AutoMode2 {
+            vec![
+                item.output_path.with_extension("iso"),
+                item.output_path.with_extension("bin"),
+            ]
+        } else {
+            vec![item.output_path.clone()]
+        };
+        for path in paths {
+            if !destinations.insert(path.clone()) {
+                return Err(ExtractError::OutputExists(path.display().to_string()));
+            }
+            if path.try_exists()? {
+                for source in &sources {
+                    if source.try_exists()? && same_file::is_same_file(source, &path)? {
+                        return Err(ExtractError::SourceCollision(path.display().to_string()));
+                    }
+                }
+                if !overwrite {
+                    return Err(ExtractError::OutputExists(path.display().to_string()));
+                }
+            }
+        }
+    }
+
     let mut outputs = Vec::new();
 
     for item in plan {
-        check_overwrite(item, overwrite)?;
-
         if let Some(parent) = item.output_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -273,29 +317,6 @@ pub fn extract_all(plan: &[PlanItem], overwrite: bool) -> Result<Vec<OutputItem>
     }
 
     Ok(outputs)
-}
-
-// ---------------------------------------------------------------------------
-// Overwrite guard
-// ---------------------------------------------------------------------------
-
-fn check_overwrite(item: &PlanItem, overwrite: bool) -> Result<(), ExtractError> {
-    if overwrite {
-        return Ok(());
-    }
-    if item.output_kind == OutputKind::AutoMode2 {
-        let (iso_path, bin_path) = auto_output_paths(item)?;
-        if iso_path.exists() || bin_path.exists() {
-            return Err(ExtractError::OutputExists(
-                item.output_path.display().to_string(),
-            ));
-        }
-    } else if item.output_path.exists() {
-        return Err(ExtractError::OutputExists(
-            item.output_path.display().to_string(),
-        ));
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

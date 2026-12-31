@@ -5,7 +5,7 @@ use clap::{Parser, ValueEnum};
 
 use cue2iso::cue::parser::parse_cue;
 use cue2iso::encoding::decode_cue_text;
-use cue2iso::extract::{extract_all, plan_outputs, OutputKind, PlanItem};
+use cue2iso::extract::{extract_all_with_sources, plan_outputs, OutputKind, PlanItem};
 use cue2iso::layout::resolve_layout;
 use cue2iso::track_selection::TrackSelection;
 use cue2iso::{Msf, PregapPolicy};
@@ -88,6 +88,9 @@ fn main() -> Result<()> {
     let base_dir = cli.cue_path.parent().unwrap_or_else(|| Path::new("."));
     let mut layout = resolve_layout(&cue, base_dir, cli.pregap.into())?;
 
+    let mut sources = vec![cli.cue_path.clone()];
+    sources.extend(layout.iter().map(|track| track.source_path.clone()));
+
     if let Some(selection) = cli.tracks.as_deref() {
         let selector = TrackSelection::parse(selection)?;
         layout.retain(|track| selector.contains(track.track_number));
@@ -111,7 +114,7 @@ fn main() -> Result<()> {
     if cli.dry_run {
         print_plan(&plan, &out_dir);
     } else {
-        let outputs = extract_all(&plan, cli.overwrite)?;
+        let outputs = extract_all_with_sources(&plan, cli.overwrite, &sources)?;
         println!("Wrote {} outputs to {}", outputs.len(), out_dir.display());
         for output in &outputs {
             println!(

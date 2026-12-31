@@ -13,6 +13,8 @@ encoding_rs = "0.8.35"
 chardetng = "0.1.17"
 symphonia = { version = "0.5.4", default-features = false, features = ["wav", "aiff", "mp3", "pcm"], optional = true }
 
+same-file = "1.0.6"
+
 [dev-dependencies]
 tempfile = "3.12.0"
 
