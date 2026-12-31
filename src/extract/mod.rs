@@ -427,7 +427,9 @@ fn extract_audio_2352_to_wav(track: &PlanItem, out_path: &Path) -> Result<(), Ex
     let mut buffer = vec![0u8; sector_size as usize];
     for _ in 0..frames {
         input.read_exact(&mut buffer)?;
-        swap_endianness_16(&mut buffer);
+        if track.file_type == FileType::Motorola {
+            swap_endianness_16(&mut buffer);
+        }
         writer.write_all(&buffer)?;
     }
     writer.flush()?;
@@ -698,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_audio_wav_endianness_swap() {
+    fn extract_motorola_wav_endianness_swap() {
         let dir = tempdir().expect("tempdir");
         let bin_path = dir.path().join("audio.bin");
         let mut file = File::create(&bin_path).expect("create file");
@@ -714,7 +716,7 @@ mod tests {
         let track = PlanItem {
             track_number: 1,
             mode: TrackMode::Audio,
-            file_type: FileType::Binary,
+            file_type: FileType::Motorola,
             source_path: bin_path,
             start_frame: 0,
             end_frame: 1,
