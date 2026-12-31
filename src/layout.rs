@@ -18,6 +18,7 @@ pub struct LayoutTrack {
     pub source_path: PathBuf,
     /// Source position, excluding any synthetic padding.
     pub start_frame: u64,
+    pub start_byte: u64,
     pub padding_frames: u64,
     pub end_frame: Option<u64>,
 }
@@ -50,6 +51,11 @@ pub fn resolve_layout(
 
         let resolved_path = resolve_path(base_dir, &file.path);
 
+        // INDEX times address frames in this FILE. A change in sector size
+        // takes effect at the next track's first stored index (00 or 01).
+        let mut byte_offset = 0;
+        let mut previous_frame = 0;
+        let mut previous_size = file.tracks[0].mode.sector_size();
         for (idx, track) in file.tracks.iter().enumerate() {
             let msf = track.index_position(1).ok_or(LayoutError::MissingIndex01 {
                 track: track.number,
@@ -64,10 +70,16 @@ pub fn resolve_layout(
                 }
             }
             let first_stored = index00.unwrap_or(index01);
+            let sector_size = track.mode.sector_size();
+            byte_offset += (first_stored - previous_frame) * previous_size;
+            previous_frame = first_stored;
+            previous_size = sector_size;
+
             let (start_frame, padding_frames) = match pregap_policy {
                 PregapPolicy::Exclude => (index01, 0),
                 PregapPolicy::Include => (first_stored, track.pregap.map_or(0, |p| p.to_frames())),
             };
+            let start_byte = byte_offset + (start_frame - first_stored) * sector_size;
             let end_frame = file
                 .tracks
                 .get(idx + 1)
@@ -86,6 +98,7 @@ pub fn resolve_layout(
                 file_type: file.file_type.clone(),
                 source_path: resolved_path.clone(),
                 start_frame,
+                start_byte,
                 padding_frames,
                 end_frame,
             });

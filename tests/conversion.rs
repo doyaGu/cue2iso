@@ -162,3 +162,34 @@ fn synthetic_pregaps_do_not_move_source_boundaries() {
     assert_eq!(wav_data(&base.join("track01_audio.wav")), pcm[..4704]);
     assert_eq!(wav_data(&base.join("track02_audio.wav")), pcm[4704..]);
 }
+
+#[test]
+fn mixed_data_track_uses_its_physical_offset_for_detection_and_padding() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let raw = [vec![0; 2048], sector(false)].concat();
+    fs::write(base.join("disc.bin"), raw).unwrap();
+    let cue = "FILE disc.bin BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n\
+               TRACK 02 MODE2/2352\nPREGAP 00:00:01\nINDEX 01 00:00:01";
+    convert(base, cue, &["--mode2-full", "--pregap", "include"]);
+    assert_eq!(
+        fs::read(base.join("track02_mode2_2352.iso")).unwrap(),
+        [[0; 2048], [0x53; 2048]].concat()
+    );
+}
+
+#[test]
+fn mixed_sector_sizes_respect_index00_and_track_selection() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let data = vec![0x71; 2048];
+    let audio = [[1; 2352], [2; 2352], [3; 2352]].concat();
+    fs::write(base.join("disc.bin"), [&data[..], &audio].concat()).unwrap();
+    let cue = "FILE disc.bin BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n\
+               TRACK 02 AUDIO\nINDEX 00 00:00:01\nINDEX 01 00:00:02";
+    convert(base, cue, &["--tracks", "2"]);
+    assert_eq!(wav_data(&base.join("track02_audio.wav")), audio[2352..]);
+    convert(base, cue, &["--pregap", "include", "--overwrite"]);
+    assert_eq!(fs::read(base.join("track01_mode1_2048.iso")).unwrap(), data);
+    assert_eq!(wav_data(&base.join("track02_audio.wav")), audio);
+}

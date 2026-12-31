@@ -63,6 +63,7 @@ pub struct PlanItem {
     pub file_type: FileType,
     pub source_path: PathBuf,
     pub start_frame: u64,
+    pub start_byte: u64,
     pub padding_frames: u64,
     pub end_frame: u64,
     /// Output length, including generated pregap frames.
@@ -93,17 +94,24 @@ pub enum ExtractError {
     Io(#[from] std::io::Error),
 }
 
+/// Bound a track in source frames. Only the final track owns the remainder
+/// of the file. Earlier tracks can be followed by a different sector size.
 fn resolve_end_frame(track: &LayoutTrack) -> Result<u64, ExtractError> {
     let invalid = || ExtractError::InvalidRange(track.source_path.display().to_string());
     let limit = if track.mode.is_audio() && track.file_type.is_audio() {
         audio_total_frames(&track.source_path, &track.file_type)?
     } else if track.file_type.is_binary() {
         let size = track.mode.sector_size();
-        let bytes = open_source(&track.source_path)?.get_ref().metadata()?.len();
-        if bytes % size != 0 {
+        let remaining = open_source(&track.source_path)?
+            .get_ref()
+            .metadata()?
+            .len()
+            .checked_sub(track.start_byte)
+            .ok_or_else(invalid)?;
+        if track.end_frame.is_none() && remaining % size != 0 {
             return Err(invalid());
         }
-        bytes / size
+        track.start_frame + remaining / size
     } else {
         return Err(ExtractError::UnsupportedSourceType {
             track: track.track_number,
@@ -147,6 +155,7 @@ pub fn plan_outputs(
             file_type: track.file_type.clone(),
             source_path: track.source_path.clone(),
             start_frame: track.start_frame,
+            start_byte: track.start_byte,
             padding_frames: track.padding_frames,
             end_frame: end,
             frame_count: frames + track.padding_frames,
@@ -281,16 +290,14 @@ fn determine_output_kind(
         TrackMode::Mode2_2352 => {
             let count = mode2_sample.unwrap_or(frames).clamp(1, frames);
             let mut input = open_source(&track.source_path)?;
-            input.seek(SeekFrom::Start(
-                track.start_frame * track.mode.sector_size(),
-            ))?;
+            input.seek(SeekFrom::Start(track.start_byte))?;
             let mut buffer = [0u8; MODE2_SECTOR_SIZE as usize];
             for i in 0..count {
                 if count < frames && i > 0 {
                     // Multiply before division to include the final sector.
                     let offset = (i as u128 * (frames - 1) as u128 / (count - 1) as u128) as u64;
                     input.seek(SeekFrom::Start(
-                        track.start_frame * track.mode.sector_size() + offset * MODE2_SECTOR_SIZE,
+                        track.start_byte + offset * MODE2_SECTOR_SIZE,
                     ))?;
                 }
                 input.read_exact(&mut buffer)?;
@@ -358,9 +365,7 @@ fn extract_fixed_sector(
     data_len: usize,
 ) -> Result<(), ExtractError> {
     let mut input = open_source(&track.source_path)?;
-    input.seek(SeekFrom::Start(
-        track.start_frame * track.mode.sector_size(),
-    ))?;
+    input.seek(SeekFrom::Start(track.start_byte))?;
     write_padding(writer, track.padding_frames, data_len)?;
     let mut buffer = vec![0u8; track.mode.sector_size() as usize];
     for _ in track.start_frame..track.end_frame {
@@ -378,7 +383,7 @@ fn extract_mode2_auto_single_pass(
     dir: &Path,
 ) -> Result<(OutputKind, NamedTempFile), ExtractError> {
     let mut input = open_source(&item.source_path)?;
-    input.seek(SeekFrom::Start(item.start_frame * MODE2_SECTOR_SIZE))?;
+    input.seek(SeekFrom::Start(item.start_byte))?;
     let mut iso_file = NamedTempFile::new_in(dir)?;
     let mut bin_file = NamedTempFile::new_in(dir)?;
     let mut iso = BufWriter::new(iso_file.as_file_mut());
@@ -515,6 +520,7 @@ mod tests {
             file_type: FileType::Binary,
             source_path: source.clone(),
             start_frame: 0,
+            start_byte: 0,
             padding_frames: 0,
             end_frame: None,
         };
@@ -540,6 +546,7 @@ mod tests {
             file_type: FileType::Binary,
             source_path: bin_path,
             start_frame: 0,
+            start_byte: 0,
             padding_frames: 0,
             end_frame: 2,
             frame_count: 2,
@@ -565,6 +572,7 @@ mod tests {
             file_type: FileType::Binary,
             source_path: bin_path,
             start_frame: 0,
+            start_byte: 0,
             padding_frames: 0,
             end_frame: 1,
             frame_count: 1,
@@ -600,6 +608,7 @@ mod tests {
             file_type: FileType::Motorola,
             source_path: bin_path,
             start_frame: 0,
+            start_byte: 0,
             padding_frames: 0,
             end_frame: 1,
             frame_count: 1,
