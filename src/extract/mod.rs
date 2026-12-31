@@ -197,17 +197,20 @@ pub fn plan_outputs(
     let mut plan = Vec::with_capacity(layout.len());
 
     for track in layout {
-        let output_kind = determine_output_kind(track, mode2_sample, mode2_detect_during_extract)?;
+        let (start, end, _) = compute_frame_range(track, track.mode.sector_size())?;
+        let frame_count = end - start;
+        let output_kind = determine_output_kind(
+            track,
+            frame_count,
+            mode2_sample,
+            mode2_detect_during_extract,
+        )?;
         let extension = output_kind.extension();
         let file_name = format!(
             "track{:02}_{}.{}",
             track.track_number, track.mode, extension
         );
         let output_path = out_dir.join(file_name);
-
-        let sector_size = track.mode.sector_size();
-        let (start, end, _total) = compute_frame_range(track, sector_size)?;
-        let frame_count = end - start;
 
         plan.push(PlanItem {
             track_number: track.track_number,
@@ -324,60 +327,43 @@ pub fn extract_all_with_sources(
 // ---------------------------------------------------------------------------
 
 fn determine_output_kind(
-    track: &impl TrackSource,
+    track: &LayoutTrack,
+    frames: u64,
     mode2_sample: Option<u64>,
     mode2_detect_during_extract: bool,
 ) -> Result<OutputKind, ExtractError> {
-    if !track.file_type().is_binary() && !track.mode().is_audio() {
-        return Err(ExtractError::UnsupportedSourceType {
-            track: track.track_number(),
-            file_type: track.file_type().clone(),
-        });
-    }
-    let kind = match track.mode() {
-        TrackMode::Audio => OutputKind::Wav,
-        TrackMode::Mode1_2048 | TrackMode::Mode1_2352 => OutputKind::Iso,
-        TrackMode::Mode2_2336 => OutputKind::Bin,
+    match track.mode {
+        TrackMode::Audio => Ok(OutputKind::Wav),
+        TrackMode::Mode1_2048 | TrackMode::Mode1_2352 => Ok(OutputKind::Iso),
+        TrackMode::Mode2_2336 => Ok(OutputKind::Bin),
+        TrackMode::Mode2_2352 if mode2_detect_during_extract => Ok(OutputKind::AutoMode2),
         TrackMode::Mode2_2352 => {
-            if mode2_detect_during_extract {
-                OutputKind::AutoMode2
-            } else if detect_mode2_form1(track, mode2_sample)? {
+            let count = mode2_sample.unwrap_or(frames).clamp(1, frames);
+            let mut input = open_source(&track.source_path)?;
+            input.seek(SeekFrom::Start(track.start_frame * MODE2_SECTOR_SIZE))?;
+            let mut buffer = [0u8; MODE2_SECTOR_SIZE as usize];
+            for i in 0..count {
+                if count < frames && i > 0 {
+                    // Multiply before division to include the final sector.
+                    let offset = (i as u128 * (frames - 1) as u128 / (count - 1) as u128) as u64;
+                    input.seek(SeekFrom::Start(
+                        track.start_frame * MODE2_SECTOR_SIZE + offset * MODE2_SECTOR_SIZE,
+                    ))?;
+                }
+                input.read_exact(&mut buffer)?;
+                if !is_mode2_form1_sector(&buffer) {
+                    return Ok(OutputKind::Bin);
+                }
+            }
+            // A partial sample can disprove Form 1, but cannot prove it.
+            // Verify unsampled sectors while extracting before committing ISO.
+            Ok(if count == frames {
                 OutputKind::Iso
             } else {
-                OutputKind::Bin
-            }
-        }
-    };
-    Ok(kind)
-}
-
-fn detect_mode2_form1(track: &impl TrackSource, sample: Option<u64>) -> Result<bool, ExtractError> {
-    let (start, end, _total) = compute_frame_range(track, MODE2_SECTOR_SIZE)?;
-    let frames = end - start;
-
-    let mut input = open_source(track.source_path())?;
-    let mut buffer = vec![0u8; MODE2_SECTOR_SIZE as usize];
-
-    if let Some(sample_count) = sample {
-        for frame in sample_frames(start, frames, sample_count) {
-            input.seek(SeekFrom::Start(frame * MODE2_SECTOR_SIZE))?;
-            input.read_exact(&mut buffer)?;
-            if !is_mode2_form1_sector(&buffer) {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-
-    input.seek(SeekFrom::Start(start * MODE2_SECTOR_SIZE))?;
-    for _ in 0..frames {
-        input.read_exact(&mut buffer)?;
-        if !is_mode2_form1_sector(&buffer) {
-            return Ok(false);
+                OutputKind::AutoMode2
+            })
         }
     }
-
-    Ok(true)
 }
 
 fn is_mode2_form1_sector(buffer: &[u8]) -> bool {
@@ -392,25 +378,6 @@ fn is_mode2_form1_sector(buffer: &[u8]) -> bool {
     }
     (buffer[18] & MODE2_FORM2_FLAG) == 0
 }
-
-fn sample_frames(start: u64, frames: u64, sample_count: u64) -> Vec<u64> {
-    let mut count = sample_count.max(1);
-    if frames == 0 {
-        return Vec::new();
-    }
-    count = count.min(frames);
-    if count == 1 {
-        return vec![start];
-    }
-
-    let last = start + frames - 1;
-    let step = (frames - 1) / (count - 1);
-    (0..count).map(|i| (start + i * step).min(last)).collect()
-}
-
-// ---------------------------------------------------------------------------
-// Sector extraction helpers
-// ---------------------------------------------------------------------------
 
 fn extract_mode1_2048(track: &PlanItem, out_path: &Path) -> Result<(), ExtractError> {
     extract_fixed_sector(track, out_path, 2048, 0, 2048)

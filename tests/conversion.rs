@@ -96,3 +96,24 @@ fn binary_pcm_stays_little_endian_with_utf8_bom() {
     convert(dir.path(), cue, &[]);
     assert_eq!(wav_data(&dir.path().join("track01_audio.wav")), pcm);
 }
+
+#[test]
+fn samples_reach_the_last_sector() {
+    let dir = tempdir().unwrap();
+    let raw = [sector(false).repeat(349), sector(true)].concat();
+    fs::write(dir.path().join("disc.bin"), &raw).unwrap();
+    let plan = convert(dir.path(), MODE2, &["--dry-run"]);
+    assert!(plan.contains(BIN) && !plan.contains(ISO));
+    convert(dir.path(), MODE2, &[]);
+    assert_eq!(fs::read(dir.path().join(BIN)).unwrap(), raw);
+}
+
+#[test]
+fn form2_between_samples_keeps_the_entire_raw_track() {
+    let dir = tempdir().unwrap();
+    let raw = [sector(false), sector(true), sector(false)].concat();
+    fs::write(dir.path().join("disc.bin"), &raw).unwrap();
+    convert(dir.path(), MODE2, &["--mode2-sample", "2"]);
+    assert!(!dir.path().join(ISO).exists());
+    assert_eq!(fs::read(dir.path().join(BIN)).unwrap(), raw);
+}

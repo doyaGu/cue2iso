@@ -32,10 +32,10 @@ struct Cli {
     /// List planned outputs without writing files
     #[arg(long, alias = "list")]
     dry_run: bool,
-    /// Sample N sectors when detecting Mode2 Form1 (faster, heuristic)
+    /// Pre-scan N Mode2 sectors, verifying inconclusive samples during extraction
     #[arg(long, value_name = "SECTORS", env = "CUE2ISO_MODE2_SAMPLE")]
     mode2_sample: Option<u64>,
-    /// Fully scan Mode2/2352 tracks when detecting Form1 (slow but accurate)
+    /// Determine the Mode2/2352 output format up front with a full scan
     #[arg(long, conflicts_with = "mode2_sample")]
     mode2_full: bool,
     /// Detect Mode2 Form1 during extraction (single-pass, writes temp files)
