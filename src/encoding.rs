@@ -19,7 +19,7 @@ pub enum EncodingError {
 pub fn decode_cue_text(bytes: &[u8], encoding: &str) -> Result<String, EncodingError> {
     if encoding.eq_ignore_ascii_case("auto") {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            return Ok(text.to_string());
+            return Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string());
         }
         let mut detector = EncodingDetector::new();
         detector.feed(bytes, true);

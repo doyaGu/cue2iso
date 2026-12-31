@@ -33,11 +33,11 @@ fn wav_data(path: &Path) -> Vec<u8> {
 }
 
 #[test]
-fn binary_pcm_stays_little_endian() {
+fn binary_pcm_stays_little_endian_with_utf8_bom() {
     let dir = tempdir().unwrap();
     let pcm = [0x34, 0x12, 0xcd, 0xab].repeat(588);
     fs::write(dir.path().join("disc.bin"), &pcm).unwrap();
-    let cue = "FILE disc.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00";
+    let cue = "\u{feff}FILE disc.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00";
     convert(dir.path(), cue, &[]);
     assert_eq!(wav_data(&dir.path().join("track01_audio.wav")), pcm);
 }
