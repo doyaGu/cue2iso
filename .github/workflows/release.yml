@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - name: Test all features
+        run: cargo +stable test --locked --all-features --all-targets --target ${{ matrix.target }}
+      - name: Build optimized CLI with audio decoding
+        run: cargo +stable build --locked --release --features audio-decode --bin cue2iso --target ${{ matrix.target }}
+      - name: Check version and stage files
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=cue2iso
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=cue2iso.exe; fi
+          binary="target/$TARGET/release/$exe"
+          version=$("$binary" --version | tr -d '\r')
+          [[ "$version" =~ ^cue2iso\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+          tag="v${BASH_REMATCH[1]}"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Expected tag $tag for this binary, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          package="cue2iso-$tag-$TARGET"
+          mkdir "$package"
+          cp "$binary" README.md LICENSE "$package/"
+          "$package/$exe" --help
+          echo "PACKAGE=$package" >> "$GITHUB_ENV"
+      - name: Create ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath $env:PACKAGE -DestinationPath "$env:PACKAGE.zip"
+      - name: Create tarball
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: |
+            cue2iso-*.zip
+            cue2iso-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    name: Verify packages and publish tags
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+      - name: Inspect archives and generate checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(cue2iso-*.zip cue2iso-*.tar.gz)
+          [[ ${#archives[@]} -eq 6 ]]
+          for file in "${archives[@]}"; do
+            if [[ "$file" == *.zip ]]; then
+              unzip -q "$file" -d unpacked
+              dir="unpacked/${file%.zip}"
+              test -s "$dir/cue2iso.exe"
+            else
+              mkdir -p unpacked
+              tar -xzf "$file" -C unpacked
+              dir="unpacked/${file%.tar.gz}"
+              test -x "$dir/cue2iso"
+            fi
+            test -s "$dir/README.md"
+            test -s "$dir/LICENSE"
+          done
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "cue2iso $GITHUB_REF_NAME" --notes-from-tag \
+            cue2iso-*.zip cue2iso-*.tar.gz SHA256SUMS
