@@ -428,8 +428,10 @@ impl OutputKind {
 }
 
 fn swap_endianness_16(buffer: &mut [u8]) {
-    for chunk in buffer.chunks_exact_mut(2) {
-        chunk.swap(0, 1);
+    let (samples, remainder) = buffer.as_chunks_mut::<2>();
+    debug_assert!(remainder.is_empty());
+    for sample in samples {
+        sample.swap(0, 1);
     }
 }
 
