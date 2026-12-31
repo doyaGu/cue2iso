@@ -39,7 +39,8 @@ output names, format selection or required temporary space in the README.
 
 1. Update the package version in `Cargo.toml`, refresh `Cargo.lock` and push the
    tested changes to `main`.
-2. Use **Actions → Release → Run workflow** on `main` for a dry run. It builds
+2. Use **Actions → Release → Run workflow** on `main` with `publish_tag`
+   empty for a dry run. It builds
    six targets with `audio-decode` and checks the archives without publishing.
    The Intel Mac runner cross-compiles the Apple silicon binary and checks
    its architecture. Regular CI runs the tests on Apple silicon. The build
@@ -51,4 +52,7 @@ output names, format selection or required temporary space in the README.
    and the published assets. The workflow checks the tag against the binary
    version, then publishes the six archives and `SHA256SUMS` together.
 
-Re-run failed jobs for transient runner errors. Keep published tags immutable.
+Re-run failed jobs for transient runner errors. If a workflow fix is needed
+after tagging, push the fix to `main`, then run the workflow from `main` with
+`publish_tag` set to the existing, unreleased tag. This rebuilds the tagged
+sources with the corrected workflow. Keep published tags immutable.

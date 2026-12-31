@@ -4,9 +4,17 @@ on:
   push:
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: Existing version tag to rebuild and publish (leave blank for a dry run)
+        required: false
+        type: string
 
 permissions:
   contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.publish_tag }}
 
 jobs:
   build:
@@ -32,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
@@ -49,8 +58,8 @@ jobs:
           version=$("$binary" --version | tr -d '\r')
           [[ "$version" =~ ^cue2iso\ ([0-9]+\.[0-9]+\.[0-9]+)$ ]]
           tag="v${BASH_REMATCH[1]}"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
-            echo "::error::Expected tag $tag for this binary, got $GITHUB_REF_NAME"
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "$tag" ]]; then
+            echo "::error::Expected tag $tag for this binary, got $RELEASE_TAG"
             exit 1
           fi
           package="cue2iso-$tag-$TARGET"
@@ -130,11 +139,20 @@ jobs:
           sha256sum -c SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref_type == 'tag'
+        if: env.RELEASE_TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "cue2iso $GITHUB_REF_NAME" --notes-from-tag \
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          ref=$(gh api "$repo/git/ref/tags/$RELEASE_TAG")
+          notes=(--generate-notes)
+          if [[ $(jq -r .object.type <<< "$ref") == tag ]]; then
+            sha=$(jq -r .object.sha <<< "$ref")
+            gh api "$repo/git/tags/$sha" --jq .message > release-notes.md
+            notes=(--notes-file release-notes.md)
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "cue2iso $RELEASE_TAG" "${notes[@]}" \
             cue2iso-*.zip cue2iso-*.tar.gz SHA256SUMS
