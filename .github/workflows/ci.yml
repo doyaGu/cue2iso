@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo +stable fmt --all -- --check
+      - name: Lint default features
+        if: runner.os == 'Linux'
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Lint all features
+        if: runner.os == 'Linux'
+        run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test default features
+        run: cargo +stable test --locked --all-targets
+      - name: Test audio decoding
+        run: cargo +stable test --locked --all-targets --all-features
+      - name: Generate example disc
+        run: cargo +stable run --locked --example mixed_mode
+      - name: Extract example tracks
+        run: cargo +stable run --locked -- target/cue2iso-demo/mixed.cue
