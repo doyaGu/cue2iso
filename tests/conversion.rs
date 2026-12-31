@@ -138,3 +138,27 @@ fn mode2_temp_and_unselected_files_are_preserved() {
     }
     assert_eq!(fs::read_dir(base).unwrap().count(), 6);
 }
+
+#[test]
+fn synthetic_pregaps_do_not_move_source_boundaries() {
+    let dir = tempdir().unwrap();
+    let base = dir.path();
+    let pcm = [[1; 2352], [2; 2352], [3; 2352]].concat();
+    fs::write(base.join("disc.bin"), &pcm).unwrap();
+    let cue = "FILE disc.bin BINARY\nTRACK 01 AUDIO\nPREGAP 00:00:01\nINDEX 01 00:00:00\n\
+               TRACK 02 AUDIO\nPREGAP 00:00:01\nINDEX 01 00:00:02";
+    let plan = convert(base, cue, &["--pregap", "include", "--dry-run"]);
+    assert!(plan.contains("3 output frames including a 1-frame generated pregap"));
+    convert(base, cue, &["--pregap", "include"]);
+    assert_eq!(
+        wav_data(&base.join("track01_audio.wav")),
+        [&[0; 2352][..], &pcm[..4704]].concat()
+    );
+    assert_eq!(
+        wav_data(&base.join("track02_audio.wav")),
+        [&[0; 2352][..], &pcm[4704..]].concat()
+    );
+    convert(base, cue, &["--overwrite"]);
+    assert_eq!(wav_data(&base.join("track01_audio.wav")), pcm[..4704]);
+    assert_eq!(wav_data(&base.join("track02_audio.wav")), pcm[4704..]);
+}

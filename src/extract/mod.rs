@@ -63,7 +63,9 @@ pub struct PlanItem {
     pub file_type: FileType,
     pub source_path: PathBuf,
     pub start_frame: u64,
+    pub padding_frames: u64,
     pub end_frame: u64,
+    /// Output length, including generated pregap frames.
     pub frame_count: u64,
     pub output_kind: OutputKind,
     pub output_path: PathBuf,
@@ -145,8 +147,9 @@ pub fn plan_outputs(
             file_type: track.file_type.clone(),
             source_path: track.source_path.clone(),
             start_frame: track.start_frame,
+            padding_frames: track.padding_frames,
             end_frame: end,
-            frame_count: frames,
+            frame_count: frames + track.padding_frames,
             output_kind,
             output_path,
         });
@@ -319,6 +322,18 @@ fn is_mode2_form1_sector(buffer: &[u8]) -> bool {
     (buffer[18] & MODE2_FORM2_FLAG) == 0
 }
 
+fn write_padding(
+    writer: &mut impl Write,
+    frames: u64,
+    bytes_per_frame: usize,
+) -> Result<(), ExtractError> {
+    let zeros = [0; 2352];
+    for _ in 0..frames {
+        writer.write_all(&zeros[..bytes_per_frame])?;
+    }
+    Ok(())
+}
+
 fn extract_audio_2352_to_wav(
     track: &PlanItem,
     writer: &mut impl Write,
@@ -330,6 +345,7 @@ fn extract_audio_2352_to_wav(
         .ok_or_else(|| ExtractError::OutputTooLarge(track.output_path.display().to_string()))?;
     write_wav_header(&mut *writer, data_len as u32)?;
     if track.file_type.is_audio() {
+        write_padding(writer, track.padding_frames, 2352)?;
         return extract_audio_file_to_wav(track, writer);
     }
     extract_fixed_sector(track, writer, 0, 2352)
@@ -345,6 +361,7 @@ fn extract_fixed_sector(
     input.seek(SeekFrom::Start(
         track.start_frame * track.mode.sector_size(),
     ))?;
+    write_padding(writer, track.padding_frames, data_len)?;
     let mut buffer = vec![0u8; track.mode.sector_size() as usize];
     for _ in track.start_frame..track.end_frame {
         input.read_exact(&mut buffer)?;
@@ -366,6 +383,8 @@ fn extract_mode2_auto_single_pass(
     let mut bin_file = NamedTempFile::new_in(dir)?;
     let mut iso = BufWriter::new(iso_file.as_file_mut());
     let mut bin = BufWriter::new(bin_file.as_file_mut());
+    write_padding(&mut iso, item.padding_frames, 2048)?;
+    write_padding(&mut bin, item.padding_frames, 2352)?;
 
     let mut buffer = [0u8; MODE2_SECTOR_SIZE as usize];
     let mut all_form1 = true;
@@ -496,6 +515,7 @@ mod tests {
             file_type: FileType::Binary,
             source_path: source.clone(),
             start_frame: 0,
+            padding_frames: 0,
             end_frame: None,
         };
         let plan = plan_outputs(&[track], dir.path(), None, true).unwrap();
@@ -520,6 +540,7 @@ mod tests {
             file_type: FileType::Binary,
             source_path: bin_path,
             start_frame: 0,
+            padding_frames: 0,
             end_frame: 2,
             frame_count: 2,
             output_kind: OutputKind::Iso,
@@ -544,6 +565,7 @@ mod tests {
             file_type: FileType::Binary,
             source_path: bin_path,
             start_frame: 0,
+            padding_frames: 0,
             end_frame: 1,
             frame_count: 1,
             output_kind: OutputKind::Wav,
@@ -578,6 +600,7 @@ mod tests {
             file_type: FileType::Motorola,
             source_path: bin_path,
             start_frame: 0,
+            padding_frames: 0,
             end_frame: 1,
             frame_count: 1,
             output_kind: OutputKind::Wav,

@@ -16,7 +16,9 @@ pub struct LayoutTrack {
     pub mode: TrackMode,
     pub file_type: FileType,
     pub source_path: PathBuf,
+    /// Source position, excluding any synthetic padding.
     pub start_frame: u64,
+    pub padding_frames: u64,
     pub end_frame: Option<u64>,
 }
 
@@ -26,8 +28,6 @@ pub enum LayoutError {
     MissingIndex01 { track: u8 },
     #[error("INDEX 00 occurs after INDEX 01 for track {track}")]
     InvalidIndexOrder { track: u8 },
-    #[error("PREGAP exceeds INDEX 01 for track {track}")]
-    InvalidPregap { track: u8 },
     #[error("Track {track} has non-monotonic index range")]
     NonMonotonicRange { track: u8 },
     #[error("No tracks found in FILE {path}")]
@@ -50,9 +50,7 @@ pub fn resolve_layout(
 
         let resolved_path = resolve_path(base_dir, &file.path);
 
-        let mut start_frames = Vec::new();
-        let mut index00_frames = Vec::new();
-        for track in &file.tracks {
+        for (idx, track) in file.tracks.iter().enumerate() {
             let msf = track.index_position(1).ok_or(LayoutError::MissingIndex01 {
                 track: track.number,
             })?;
@@ -65,43 +63,18 @@ pub fn resolve_layout(
                     });
                 }
             }
-            let start_frame = match pregap_policy {
-                PregapPolicy::Exclude => index01,
-                PregapPolicy::Include => {
-                    if let Some(index00_frame) = index00 {
-                        index00_frame
-                    } else if let Some(pregap) = track.pregap {
-                        let pregap_frames = pregap.to_frames();
-                        if pregap_frames > index01 {
-                            return Err(LayoutError::InvalidPregap {
-                                track: track.number,
-                            });
-                        }
-                        index01 - pregap_frames
-                    } else {
-                        index01
-                    }
-                }
+            let first_stored = index00.unwrap_or(index01);
+            let (start_frame, padding_frames) = match pregap_policy {
+                PregapPolicy::Exclude => (index01, 0),
+                PregapPolicy::Include => (first_stored, track.pregap.map_or(0, |p| p.to_frames())),
             };
-            start_frames.push(start_frame);
-            index00_frames.push(index00);
-        }
-
-        for (idx, track) in file.tracks.iter().enumerate() {
-            let start_frame = start_frames[idx];
-            let end_frame = if idx + 1 < start_frames.len() {
-                match pregap_policy {
-                    PregapPolicy::Exclude => match index00_frames.get(idx + 1).and_then(|v| *v) {
-                        Some(index00) => Some(index00),
-                        None => start_frames.get(idx + 1).copied(),
-                    },
-                    PregapPolicy::Include => start_frames.get(idx + 1).copied(),
-                }
-            } else {
-                None
-            };
+            let end_frame = file
+                .tracks
+                .get(idx + 1)
+                .and_then(|next| next.index_position(0).or_else(|| next.index_position(1)))
+                .map(|msf| msf.to_frames());
             if let Some(end) = end_frame {
-                if end <= start_frame {
+                if end <= index01 {
                     return Err(LayoutError::NonMonotonicRange {
                         track: track.number,
                     });
@@ -113,6 +86,7 @@ pub fn resolve_layout(
                 file_type: file.file_type.clone(),
                 source_path: resolved_path.clone(),
                 start_frame,
+                padding_frames,
                 end_frame,
             });
         }
@@ -291,7 +265,8 @@ mod tests {
 
         let layout = resolve_layout(&cue, Path::new("."), PregapPolicy::Include).expect("layout");
         assert_eq!(layout.len(), 2);
-        assert_eq!(layout[0].start_frame, 750);
+        assert_eq!(layout[0].start_frame, 1500);
+        assert_eq!(layout[0].padding_frames, 750);
         assert_eq!(layout[0].end_frame, Some(2250));
         assert_eq!(layout[1].start_frame, 2250);
         assert_eq!(layout[1].end_frame, None);

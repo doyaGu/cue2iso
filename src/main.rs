@@ -47,7 +47,7 @@ struct Cli {
     /// Only process selected track numbers (e.g. "1,3-5")
     #[arg(long, value_name = "LIST")]
     tracks: Option<String>,
-    /// Include or exclude pregap frames when extracting tracks
+    /// Include or exclude stored INDEX 00 frames and generated PREGAP padding
     #[arg(long, value_enum, default_value = "exclude")]
     pregap: CliPregapPolicy,
 }
@@ -87,7 +87,6 @@ fn main() -> Result<()> {
 
     let base_dir = cli.cue_path.parent().unwrap_or_else(|| Path::new("."));
     let mut layout = resolve_layout(&cue, base_dir, cli.pregap.into())?;
-
     let mut sources = vec![cli.cue_path.clone()];
     sources.extend(layout.iter().map(|track| track.source_path.clone()));
 
@@ -153,15 +152,22 @@ fn print_plan(plan: &[PlanItem], out_dir: &Path) {
     for item in plan {
         let start = format_msf(item.start_frame);
         let end = format_msf(item.end_frame);
+        let length = if item.padding_frames == 0 {
+            format!("{} frames", item.frame_count)
+        } else {
+            format!(
+                "{} output frames including a {}-frame generated pregap",
+                item.frame_count, item.padding_frames
+            )
+        };
 
         if item.output_kind == OutputKind::AutoMode2 {
             let iso_path = out_dir.join(format!("track{:02}_{}.iso", item.track_number, item.mode));
             let bin_path = out_dir.join(format!("track{:02}_{}.bin", item.track_number, item.mode));
             println!(
-                "- track {:02} {:<10} {start}..{end} ({} frames) src={} -> {} or {} ({})",
+                "- track {:02} {:<10} {start}..{end} ({length}) src={} -> {} or {} ({})",
                 item.track_number,
                 item.mode,
-                item.frame_count,
                 item.source_path.display(),
                 iso_path.display(),
                 bin_path.display(),
@@ -169,10 +175,9 @@ fn print_plan(plan: &[PlanItem], out_dir: &Path) {
             );
         } else {
             println!(
-                "- track {:02} {:<10} {start}..{end} ({} frames) src={} -> {} ({})",
+                "- track {:02} {:<10} {start}..{end} ({length}) src={} -> {} ({})",
                 item.track_number,
                 item.mode,
-                item.frame_count,
                 item.source_path.display(),
                 item.output_path.display(),
                 item.output_kind,
