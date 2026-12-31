@@ -34,3 +34,19 @@ error. For audio changes, check both WAV length fields and the PCM payload.
 
 Keep each fix and its regression test together. Describe any changes to
 output names, format selection or required temporary space in the README.
+
+## Publishing a release
+
+1. Update the package version in `Cargo.toml`, refresh `Cargo.lock` and push the
+   tested changes to `main`.
+2. Use **Actions → Release → Run workflow** on `main` for a dry run. It tests
+   six targets, builds with `audio-decode` and checks the archives without
+   publishing. The build artifacts are available for seven days.
+3. Create an annotated `vMAJOR.MINOR.PATCH` tag on the tested commit.
+   Write the release notes in the tag message. Push just that tag with
+   `git push origin vMAJOR.MINOR.PATCH`, substituting the actual version.
+4. Check the [Release workflow](https://github.com/doyaGu/cue2iso/actions/workflows/release.yml)
+   and the published assets. The workflow checks the tag against the binary
+   version, then publishes the six archives and `SHA256SUMS` together.
+
+Re-run failed jobs for transient runner errors. Keep published tags immutable.

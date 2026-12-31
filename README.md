@@ -10,10 +10,26 @@ files for tracks that need the original sector data. It handles multiple
 
 ## Quick start
 
-Install with [Rust and Cargo](https://rustup.rs/).
+Download a prebuilt archive from [GitHub Releases](https://github.com/doyaGu/cue2iso/releases/latest).
+Choose the filename that matches your system. All release binaries include
+WAVE, AIFF and MP3 decoding.
+
+| Platform | Intel / AMD 64-bit | ARM64 |
+| --- | --- | --- |
+| Windows | `x86_64-pc-windows-msvc.zip` | `aarch64-pc-windows-msvc.zip` |
+| Linux (glibc) | `x86_64-unknown-linux-gnu.tar.gz` | `aarch64-unknown-linux-gnu.tar.gz` |
+| macOS | `x86_64-apple-darwin.tar.gz` | `aarch64-apple-darwin.tar.gz` |
+
+Each filename begins with `cue2iso-v<version>-`. For example, on Apple silicon,
+choose `cue2iso-v0.1.0-aarch64-apple-darwin.tar.gz`. Download `SHA256SUMS`
+from the same release and compare the archive's SHA-256 digest with its entry.
+Use `Get-FileHash` in PowerShell, `sha256sum` on Linux or `shasum -a 256` on macOS.
+
+Extract the archive and put the executable on your `PATH`. To run directly
+from the extracted folder, use `.\cue2iso.exe` in PowerShell or `./cue2iso`
+on Linux and macOS.
 
 ```sh
-cargo install --locked --git https://github.com/doyaGu/cue2iso.git
 cue2iso disc.cue --dry-run
 cue2iso disc.cue
 ```
@@ -22,8 +38,10 @@ Keep the source files where the CUE sheet expects them. Relative paths in
 `FILE` entries resolve against the CUE file's directory. A sheet named
 `disc.cue` produces one file per selected track inside `disc_out/` next to it.
 
-If the sheet references WAVE, AIFF or MP3 files, install with the optional
-decoder. Audio stored in a raw BIN works with the default build.
+### Install from source
+
+With [Rust and Cargo](https://rustup.rs/), install the same feature set as
+the release binaries. Omit `--features audio-decode` for raw BIN sources only.
 
 ```sh
 cargo install --locked --git https://github.com/doyaGu/cue2iso.git --features audio-decode
